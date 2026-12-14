@@ -212,6 +212,10 @@ void a2s_query_all() {
             case QJ_WAIT_PLAYERS:
                 if (data.size() < 6 || data[4] != 0x44) {
                     //printf("unexpected players response from %s\n", netaddr_to_ipstring(from).c_str());
+                    if (data.size() >= 9 && data[4] == 0x41) {
+                        // server issued a new challenge (the old one expired or was rejected)
+                        job.challenge = *(int*)&data[5];
+                    }
                     job.state = QJ_GOT_CHALLENGE;
                     job.reqAttempts++;
 
