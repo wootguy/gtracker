@@ -132,23 +132,26 @@
 				padding: 15px;
 				margin: 0 auto;
 			}
-			.chart-time, .chart-sma {
+			.chart-time, .chart-sma, .chart-mode {
 				padding: 5px 5px;
 				background: #222;
 				border: 1px solid #333;
 			}
-			.chart-time:hover, .chart-sma:hover {
+			.chart-time:hover, .chart-sma:hover, .chart-mode:hover {
 				cursor: pointer;
 				background: #333;
 			}
-			.chart-time.active, .chart-sma.active {
+			.chart-time.active, .chart-sma.active, .chart-mode.active {
 				background: #0074d9;
 			}
-			.time-controls, .sma-controls {
+			.time-controls, .sma-controls, .mode-controls {
 				display: inline-block;
 			}
-			.time-controls {
+			.mode-controls {
 				margin-left: 5px;
+			}
+			.time-controls {
+				margin-left: 35px;
 			}
 			.sma-controls {
 				float: right;
@@ -437,10 +440,15 @@ Hover your mouse over a rank number to see its &quot;player hours&quot; stat, wh
 		
 		<div class="fixed-controls">
 			<div class="chart-controls">
+				<div class="mode-controls">
+					<span class="chart-controls-label" title="What the expanded server row graphs display.">Graph:</span>
+					<span class="chart-mode active" mode="players" title="Player count over time">Players</span>
+					<span class="chart-mode" mode="rank" title="Server ranking over time (1 = most popular). Rankings are updated hourly.">Rank</span>
+				</div>
 				<div class="time-controls">
 					<span class="chart-controls-label" title="How much history to view in the expanded server row graphs.
 					
-Selecting a time window longer than 1 month will average player count data to 1-hour intervals, reducing peak heights. Data points for shorter intervals represent a point in time for each minute, with no averaging.">Graph time window:</span>
+Selecting a time window longer than 1 month will average player count data to 1-hour intervals, reducing peak heights. Data points for shorter intervals represent a point in time for each minute, with no averaging.">Time window:</span>
 					<span class="chart-time" minutes="120" title="2 hour time window">2h</span>
 					<span class="chart-time" minutes="480" title="8 hour time window">8h</span>
 					<span class="chart-time" minutes="1440" title="24 hour time window">24h</span>
@@ -457,7 +465,7 @@ Selecting a time window longer than 1 month will average player count data to 1-
 				</div>
 				<div class="show_players_container">
 					<input type="checkbox" id="show_players" checked>
-					<label for="show_players" title="Show player list in expanded server rows">Show player lists</label>
+					<label for="show_players" title="Show player list in expanded server rows">Player lists</label>
 				</div>
 				<!--
 				<div class="sma-controls">

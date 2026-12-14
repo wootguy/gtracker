@@ -1,6 +1,7 @@
 var database_server = "https://w00tguy.no-ip.org/hltracker/";
 var stats_live_path = "stats/live/";
 var stats_avg_path = "stats/avg/";
+var stats_rank_path = "stats/rank/";
 var g_server_data = null;
 var g_server_list = [];
 var g_server_stats = {};
@@ -15,6 +16,13 @@ const RANK_STAT_INTERVAL = 60; // gaps between rank data points
 const RANK_STAT_AVG_INTERVAL = 60*60; // gaps between rank data points in averaged data
 var g_timeWindow = 60*60*24*14; // ignore stats older than this when generating graphs
 var g_useAvgData = false;
+var g_graphMode = "players"; // "players" or "rank"
+
+const FL_RANK_RANK16 = 64;		// rank is an absolute 16 bit value instead of a delta in this byte
+const FL_RANK_TIME32 = 128;		// time is an absolute 32 bit value instead of a 16 bit delta
+const FL_RANK_MASK = (FL_RANK_RANK16|FL_RANK_TIME32);
+const RANK_SIGN_BIT = 32;		// sign bit of the rank delta
+const RANK_GRAPH_MAX_POINTS = 1500; // rank graphs are sampled to at most this many points
 
 var g_should_refresh_servers = false;
 var auto_refresh = true;
@@ -315,19 +323,43 @@ function renderGraph(serverid) {
 	chart.setAttribute("width", svgWidth + "px");
 	chart.setAttribute("viewBox", "0 " + -svgHeight + " " + svgWidth + " " + svgHeight);
 	
-	var yScale = chartHeight / 32.0;
+	var rankMode = g_graphMode == "rank";
 	var xScale = chartWidth / (datapoints.length);
 	
+	// maps a data value to a height above the bottom of the chart area
+	var valueToY;
+	var yTicks = [];
+	if (rankMode) {
+		// rank 1 at the top, worst rank in the time window at the bottom
+		let worstRank = 2;
+		for (let i = 0; i < datapoints.length; i++) {
+			worstRank = Math.max(worstRank, datapoints[i]);
+		}
+		let steps = [1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000];
+		let step = steps.find(s => Math.ceil(worstRank / s) <= 4) || 50000;
+		let maxRank = Math.max(2, Math.ceil(worstRank / step) * step);
+		valueToY = function(rank) { return (maxRank - rank) / (maxRank - 1) * chartHeight; };
+		yTicks.push(1);
+		for (let r = step; r <= maxRank; r += step) {
+			if (r > 1) yTicks.push(r);
+		}
+	} else {
+		let yScale = chartHeight / 32.0;
+		valueToY = function(players) { return players * yScale; };
+		yTicks = [0, 8, 16, 24, 32];
+	}
+	
 	// horizontal lines
-	chartg.innerHTML = "";
-	for (let i = 0; i <= 32; i+= 8) {
-		var start = chartWidthPad-5 + "," + (i*yScale + chartHeightPad);
-		var end = (chartWidth+chartWidthPad) + "," + (i*yScale + chartHeightPad);
+	var html = ""; // assigned to chartg once at the end, because each innerHTML += re-parses everything
+	for (let t = 0; t < yTicks.length; t++) {
+		let y = valueToY(yTicks[t]) + chartHeightPad;
+		var start = chartWidthPad-5 + "," + y;
+		var end = (chartWidth+chartWidthPad) + "," + y;
 		var barpoints = start + " " + end;
 		var polyline = '<polyline fill="none" stroke="#444" stroke-width="1" points="' + barpoints + '"/>';
-		chartg.innerHTML += polyline;
+		html += polyline;
 		
-		chartg.innerHTML += '<text x="' + (chartWidthPad-10) + '" y="' + -(i*yScale + chartHeightPad) + '" fill="#ddd" transform="scale(1,-1)">' + i + '</text>';
+		html += '<text x="' + (chartWidthPad-10) + '" y="' + -y + '" fill="#ddd" transform="scale(1,-1)">' + yTicks[t] + '</text>';
 	}
 	
 	// vertical borders
@@ -335,12 +367,12 @@ function renderGraph(serverid) {
 		var start = chartWidthPad + "," + chartHeightPad;
 		var end = chartWidthPad + "," + (chartHeightPad+chartHeight);
 		var polyline = '<polyline fill="none" stroke="#444" stroke-width="1" points="' + start + " " + end + '"/>';
-		chartg.innerHTML += polyline;
+		html += polyline;
 		
 		var start = (chartWidth+chartWidthPad-1) + "," + chartHeightPad;
 		var end = (chartWidth+chartWidthPad-1) + "," + (chartHeightPad+chartHeight);
 		var polyline = '<polyline fill="none" stroke="#444" stroke-width="1" points="' + start + " " + end + '"/>';
-		chartg.innerHTML += polyline;
+		html += polyline;
 	}
 	
 	let unreachablePeriods = [];
@@ -348,50 +380,71 @@ function renderGraph(serverid) {
 	let unreachableWasProgramRestart = false;
 	
 	// data points
-	var maxValue = 32;
+	// player mode: -1 = unreachable, -2 = stat collector not running
+	// rank mode: 0 = not ranked (no players during the ranking period)
+	var lines = [];
 	var points = "";
 	for (let i = 0; i < datapoints.length; i++) {
-		let players = datapoints[i];
+		let value = datapoints[i];
 		if (datapoints[i] == -3) {
 			continue; // no data yet
 		}
-		else if (datapoints[i] < 0) {
-			players = 0;
+		
+		let isGap = rankMode ? value <= 0 : value < 0;
+		if (isGap) {
+			if (!rankMode) {
+				value = 0;
+			}
 			if (unreachableStart == -1) {
 				unreachableStart = i;
 				unreachableWasProgramRestart = datapoints[i] == -2;
 			}
 		}
-		if (unreachableStart != -1 && (datapoints[i] >= 0 || i == datapoints.length-1)) {
+		if (unreachableStart != -1 && (!isGap || i == datapoints.length-1)) {
 			let xStart = chartWidthPad + unreachableStart*xScale;
 			let rectW = (chartWidthPad + (i-1)*xScale) - xStart;
 			let rect = '<rect x="' + xStart + '" y="' + chartHeightPad + '" width="' + rectW 
 						+ '" height="' + chartHeight;
-						
-			if (unreachableWasProgramRestart) {
+			
+			if (rankMode) {
+				rect += '" fill="#333"><title>The server was not ranked during this time (no players during the ranking period).</title></rect>';
+			} else if (unreachableWasProgramRestart) {
 				rect += '" fill="#444"><title>The stat collector was not running for some or all of this time.</title></rect>';
 			} else {
 				rect += '" fill="#600"><title>The server was unreachable during this time.</title></rect>';
 			}
 			
 			unreachablePeriods.push(rect);
-			chartg.innerHTML += rect;
+			html += rect;
 			unreachableStart = -1;
 		}
 		
-		points += " " + (chartWidthPad + i*xScale) + "," + (chartHeightPad + players * yScale);
+		if (rankMode && isGap) {
+			// break the line while unranked
+			if (points) lines.push(points);
+			points = "";
+			continue;
+		}
+		
+		if (rankMode && i > 0 && i < datapoints.length-1 && datapoints[i-1] == value && datapoints[i+1] == value) {
+			continue;
+		}
+		
+		points += " " + (chartWidthPad + i*xScale) + "," + (chartHeightPad + valueToY(value));
 	}
-	{
-		var polyline = '<polyline fill="none" stroke="' + g_graphLineColor + '" stroke-width="1" points="' + points + '"/>';
-		chartg.innerHTML += polyline;
+	if (points) lines.push(points);
+	for (let l = 0; l < lines.length; l++) {
+		var polyline = '<polyline fill="none" stroke="' + g_graphLineColor + '" stroke-width="1" points="' + lines[l] + '"/>';
+		html += polyline;
 	}
 	
-	let hoverline = '<polyline class="hover-line" fill="none" stroke="#888" stroke-width="1" points="0 0 0 0"/>';
-	chartg.innerHTML += hoverline;
+	html += '<polyline class="hover-line" fill="none" stroke="#888" stroke-width="1" points="0 0 0 0"/>';
+	chartg.innerHTML = html;
+	let hoverline = chartg.getElementsByClassName("hover-line")[0];
 	hoverline = chartg.getElementsByClassName("hover-line")[0];
 	let hoverInfo = document.getElementById("hover-tooltip");
 	
-	chart.addEventListener("mousemove", function(event) {
+	chart.onmousemove = function(event) {
 		const mouseX = event.clientX + 2; // don't place exactly on cursor so tooltips still work
 		const lineX = Math.min(Math.max(mouseX - chart.getBoundingClientRect().left, chartWidthPad), svgWidth-1);
 		const relativeX = lineX - chartWidthPad;
@@ -412,9 +465,11 @@ function renderGraph(serverid) {
 				hour12: true
 			});
 			
-			let i = Math.min(Math.floor((1.0-percentX)*datapoints.length), datapoints.length-1);
-			let players = Math.max(0, datapoints[i]);
-			hoverInfo.innerHTML += "<br>" + "Players: " + players;
+			if (!rankMode) {
+				let i = Math.min(Math.floor((1.0-percentX)*datapoints.length), datapoints.length-1);
+				let players = Math.max(0, datapoints[i]);
+				hoverInfo.innerHTML += "<br>" + "Players: " + players;
+			}
 		} else if (g_timeWindow < 518400*60) { // 1y or less
 			hoverInfo.textContent = hoverDate.toLocaleString(undefined, {
 				weekday: 'short', 
@@ -431,6 +486,13 @@ function renderGraph(serverid) {
 			});
 		}
 		
+		if (rankMode) {
+			// ranks aren't averaged, so they're shown for every time window
+			let i = Math.min(Math.floor((1.0-percentX)*datapoints.length), datapoints.length-1);
+			let rank = datapoints[i];
+			hoverInfo.innerHTML += "<br>" + (rank > 0 ? "Rank: " + rank : (rank == -3 ? "No rank data" : "Not ranked"));
+		}
+		
 		hoverline.setAttribute("points", lineX + " 0 " + lineX + " 512");
 		
 		hoverInfo.style.top = (chart.getBoundingClientRect().top - 5) + 'px';
@@ -442,15 +504,16 @@ function renderGraph(serverid) {
 			hoverInfo.style.right = (chart.getBoundingClientRect().right - (lineX - (20 + playerListWidth))) + 'px';
 			hoverInfo.style.removeProperty("left");
 		}
-	});
-	row.addEventListener("mouseout", function(event) {
+	};
+	row.onmouseout = function(event) {
 		if (!row.contains(event.relatedTarget)) {
 			hoverInfo.classList.add("hidden");
 			hoverline.classList.add("hidden");
 		}
-	});
-	
-	console.log("plot " + datapoints.length + " points (" + g_server_stats[serverid]["dataView"].byteLength + " bytes)");
+	};
+
+	let dataView = g_server_stats[serverid]["dataView"];
+	console.log("plot " + datapoints.length + " points (" + (dataView ? dataView.byteLength : 0) + " bytes)");
 }
 
 function updatePlayerTable(serverid) {
@@ -679,8 +742,93 @@ function parseStatFile(serverid, dataView) {
 	}
 }
 
+function parseRankFile(serverid, dataView) {
+	// Ranks change at most once per rank update (hourly), so sample a fixed number of points
+	// across the window instead of one per minute/hour. Fewer points keeps redraws fast.
+	let numDataPoints = Math.min(g_timeWindow / RANK_STAT_INTERVAL, RANK_GRAPH_MAX_POINTS);
+	let interval = g_timeWindow / numDataPoints;
+	let now = Math.round(new Date().getTime() / 1000);
+	let startTime = now - g_timeWindow;
+	
+	// rank changes, in time order
+	let changes = [];
+	
+	// no file means the server has never been ranked
+	if (dataView) {
+		let offset = 0;
+		const version = dataView.getUint32(offset, true);
+		offset += 4;
+		let magic = new TextDecoder('utf-8').decode(new Uint8Array(dataView.buffer, dataView.byteOffset + offset, 4));
+		offset += 4;
+		
+		if (version != 1) {
+			console.error("Invalid rank file version: " + version + " != " + 1);
+		} else if (magic != "SVRK") {
+			console.error("Invalid rank file magic bytes: " + magic + " != SVRK");
+		} else {
+			let rank = 0;
+			let time = 0;
+			
+			while (offset < dataView.byteLength) {
+				let rankByte = dataView.getUint8(offset);
+				offset += 1;
+				
+				if (rankByte & FL_RANK_RANK16) {
+					rank = dataView.getUint16(offset, true);
+					offset += 2;
+				} else {
+					let delta = rankByte & ~FL_RANK_MASK;
+					if (delta & RANK_SIGN_BIT) {
+						delta -= 64; // 6 bit two's complement
+					}
+					rank += delta;
+				}
+				
+				if (rankByte & FL_RANK_TIME32) {
+					time = dataView.getUint32(offset, true);
+					offset += 4;
+				} else {
+					time += dataView.getUint16(offset, true);
+					offset += 2;
+				}
+				
+				changes.push({time: time, rank: rank});
+			}
+		}
+	}
+	
+	// sample the rank at each data point (-3 = no data yet)
+	let rankDataPoints = new Array(numDataPoints);
+	let rank = -3;
+	let c = 0;
+	for (let i = 0; i < numDataPoints; i++) {
+		let t = startTime + i*interval;
+		while (c < changes.length && changes[c].time <= t) {
+			rank = changes[c].rank;
+			c++;
+		}
+		rankDataPoints[i] = rank;
+	}
+	
+	g_server_stats[serverid] = {
+		data: rankDataPoints,
+		dataView: dataView
+	}
+}
+
+function parseGraphFile(serverid, dataView) {
+	if (g_graphMode == "rank") {
+		parseRankFile(serverid, dataView);
+	} else {
+		parseStatFile(serverid, dataView);
+	}
+}
+
 function get_graph_data_path(serverid) {
-	return database_server + (g_useAvgData ? stats_avg_path : stats_live_path) + serverid + ".dat";;
+	if (g_graphMode == "rank") {
+		return database_server + stats_rank_path + serverid + ".dat";
+	}
+	return database_server + (g_useAvgData ? stats_avg_path : stats_live_path) + serverid + ".dat";
 }
 
 function fetch_graph(serverid) {
@@ -688,14 +836,23 @@ function fetch_graph(serverid) {
 	
 	if (datpath in g_data_cache) {
 		console.log("Use cached: " + datpath);
-		parseStatFile(serverid, g_data_cache[datpath]);
+		parseGraphFile(serverid, g_data_cache[datpath]);
 		renderGraph(serverid);
 	} else {
 		console.log("Fetch: " + datpath);
+		let mode = g_graphMode;
 		fetchBinaryFile(datpath, function(data) {
+			if (mode != g_graphMode) {
+				return; // graph mode changed while fetching
+			}
 			if (data) {
 				g_data_cache[datpath] = new DataView(data);
-				parseStatFile(serverid, g_data_cache[datpath]);
+				parseGraphFile(serverid, g_data_cache[datpath]);
+				renderGraph(serverid);
+			} else if (mode == "rank") {
+				// servers that were never ranked have no rank file
+				g_data_cache[datpath] = null;
+				parseGraphFile(serverid, null);
 				renderGraph(serverid);
 			} else {
 				console.error("Failed to fetch graph data");
@@ -725,7 +882,7 @@ function expand_server_row(serverid, redraw, no_save_settings) {
 	
 	if (redraw) {
 		if (serverid in g_server_stats) {
-			parseStatFile(serverid, g_server_stats[serverid]["dataView"]);
+			parseGraphFile(serverid, g_server_stats[serverid]["dataView"]);
 			renderGraph(serverid);
 		} else {
 			fetch_graph(serverid);
@@ -888,6 +1045,7 @@ function save_settings() {
 	g_settings.show_players = document.getElementById("show_players").checked;
 	g_settings.game = document.getElementById("game_selector").value;
 	g_settings.time_window = document.querySelector(".chart-time.active").textContent;
+	g_settings.graph_mode = g_graphMode;
 	
 	if (!initial_game_load) {
 		let game = document.getElementById("game_selector").value;
@@ -938,6 +1096,7 @@ function load_settings() {
 	document.getElementById("filter_collapsed").checked = g_settings.hide_unselected;
 	document.getElementById("show_players").checked = g_settings.show_players;
 	document.getElementById("game_selector").value = g_settings.game;
+	set_graph_mode(g_settings.graph_mode);
 	
 	let timebuts = document.getElementsByClassName("chart-time");
 	for (let i = 0; i < timebuts.length; i++) {
@@ -1040,7 +1199,7 @@ function reload_charts() {
 		if (g_server_stats[serverid] == undefined) {
 			fetch_graph(serverid);
 		} else {
-			parseStatFile(serverid, g_server_stats[serverid]["dataView"]);
+			parseGraphFile(serverid, g_server_stats[serverid]["dataView"]);
 			renderGraph(serverid);
 		}
 	}
@@ -1078,6 +1237,21 @@ function change_time_window() {
 	}
 	
 	save_settings();
+}
+
+function change_graph_mode() {
+	set_graph_mode(event.currentTarget.getAttribute("mode"));
+	g_server_stats = {};
+	refetch_charts(0);
+	save_settings();
+}
+
+function set_graph_mode(mode) {
+	g_graphMode = mode == "rank" ? "rank" : "players";
+	let modebuts = document.getElementsByClassName("chart-mode");
+	for (let i = 0; i < modebuts.length; i++) {
+		modebuts[i].classList.toggle("active", modebuts[i].getAttribute("mode") == g_graphMode);
+	}
 }
 
 function update_game_styles() {
@@ -1153,6 +1327,11 @@ document.addEventListener("DOMContentLoaded",function() {
 	var timeControls = document.getElementsByClassName("chart-time");
 	for (var i = 0; i < timeControls.length; i++) {
 		timeControls[i].addEventListener("click", change_time_window);
+	}
+	
+	var modeControls = document.getElementsByClassName("chart-mode");
+	for (var i = 0; i < modeControls.length; i++) {
+		modeControls[i].addEventListener("click", change_graph_mode);
 	}
 	
 	document.getElementById("filter_offline").onchange = function() {
