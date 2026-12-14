@@ -13,6 +13,10 @@
 #include "mstream.h"
 #include "zandronum.h"
 
+#ifndef _WIN32
+#include <netdb.h>
+#endif
+
 
 #include <iostream>
 #include <vector>
@@ -272,9 +276,30 @@ mstream g_stream;
 
 int g_master_socket;
 
+#define MASTER_HOST "master.zandronum.com"
+#define MASTER_PORT 15300
+#define MASTER_FALLBACK_IP "138.201.91.74_15300" // used if DNS lookup fails
+
+// The master server IP changes occasionally, so resolve it by hostname
+sockaddr_in resolve_master_addr() {
+    addrinfo hints = {};
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_DGRAM;
+    addrinfo* res = NULL;
+
+    if (getaddrinfo(MASTER_HOST, NULL, &hints, &res) == 0 && res) {
+        sockaddr_in addr = *(sockaddr_in*)res->ai_addr;
+        addr.sin_port = htons(MASTER_PORT);
+        freeaddrinfo(res);
+        return addr;
+    }
+
+    printf("Failed to resolve %s, using fallback IP\n", MASTER_HOST);
+    return uint64_to_netaddr(ipstring_to_uint64(MASTER_FALLBACK_IP));
+}
+
 std::unordered_map<std::string, ZanSvResp> zandronum_master_query() {
-    uint64_t ip = ipstring_to_uint64("217.154.79.34_15300");
-    sockaddr_in masterAddr = uint64_to_netaddr(ip);
+    sockaddr_in masterAddr = resolve_master_addr();
 
     // send the query
     {
@@ -475,6 +500,9 @@ void parse_sv_response(ZanSvResp& resp, uint32_t flags) {
         resp.gametype = read_u8();
         resp.instagib = read_u8();
         resp.buckshot = read_u8();
+    }
+    else {
+        resp.gametype = 255;
     }
     if (flags & SQF_GAMENAME) {
         resp.gamename = read_string();
@@ -716,7 +744,7 @@ void update_zandronum_servers() {
         }
 
         if (!valid)
-            break;
+            continue; // don't stop collecting responses from other servers
 
         uint32_t time;
         uint32_t flags;
