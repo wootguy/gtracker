@@ -324,6 +324,67 @@ function get_graph_view() {
 	return view;
 }
 
+// times between start and end to label on the x axis, in hours, days, months or years
+// depending on the span, with at most maxLabels labels
+function get_time_ticks(start, end, maxLabels) {
+	const HOUR = 3600, DAY = 86400;
+	const span = end - start;
+	let steps;
+	if (span <= 3.5*DAY) { // 24h, 3d: hours, with the day of the week at midnight
+		steps = [["hour", 1, HOUR], ["hour", 2, 2*HOUR], ["hour", 3, 3*HOUR], ["hour", 6, 6*HOUR], ["hour", 12, 12*HOUR]];
+	} else if (span <= 15*DAY) { // 7d, 14d: every day
+		steps = [["day", 1, DAY]];
+	} else if (span <= 45*DAY) { // 1mo: every Monday
+		steps = [["day", 7, 7*DAY]];
+	} else if (span <= 2.5*365*DAY) { // first of each month
+		steps = [["month", 1, 30*DAY], ["month", 2, 61*DAY], ["month", 3, 91*DAY], ["month", 6, 182*DAY], ["year", 1, 365*DAY]];
+	} else { // years only
+		steps = [["year", 1, 365*DAY], ["year", 2, 730*DAY], ["year", 5, 1826*DAY], ["year", 10, 3652*DAY]];
+	}
+	let s = steps.find(s => span / s[2] <= maxLabels) || steps[steps.length-1];
+	let unit = s[0], step = s[1];
+	
+	// first boundary at or after the start, in local time
+	let d = new Date(start*1000);
+	d.setMinutes(0, 0, 0);
+	if (unit != "hour") d.setHours(0);
+	if (unit == "month" || unit == "year") d.setDate(1);
+	if (unit == "year") d.setMonth(0);
+	let advance = function(n) {
+		if (unit == "hour") d.setHours(d.getHours() + n);
+		else if (unit == "day") d.setDate(d.getDate() + n);
+		else if (unit == "month") d.setMonth(d.getMonth() + n);
+		else d.setFullYear(d.getFullYear() + n);
+	};
+	let aligned = function() {
+		if (unit == "hour") return d.getHours() % step == 0;
+		if (unit == "month") return d.getMonth() % step == 0;
+		if (unit == "year") return d.getFullYear() % step == 0;
+		if (step == 7) return d.getDay() == 1; // Mondays
+		return true;
+	};
+	while (d.getTime()/1000 < start || !aligned()) advance(1);
+	
+	let ticks = [];
+	for (; d.getTime()/1000 <= end && ticks.length < 100; advance(step)) {
+		let label;
+		if (unit == "hour") {
+			label = d.getHours() == 0 ? d.toLocaleDateString(undefined, {weekday: 'short'})
+									  : d.toLocaleTimeString(undefined, {hour: 'numeric', hour12: true});
+		} else if (unit == "day" && step == 1) {
+			label = d.toLocaleDateString(undefined, {weekday: 'short'}) + " " + d.getDate();
+		} else if (unit == "day") {
+			label = d.toLocaleDateString(undefined, {month: 'short', day: 'numeric'});
+		} else if (unit == "month") {
+			label = d.getMonth() == 0 ? "" + d.getFullYear() : d.toLocaleDateString(undefined, {month: 'short'});
+		} else {
+			label = "" + d.getFullYear();
+		}
+		ticks.push({time: d.getTime()/1000, label: label});
+	}
+	return ticks;
+}
+
 function format_zoom_range(start, end) {
 	let opts = (end - start) <= 60*60*24*2
 		? {month: 'short', day: 'numeric', hour: 'numeric', minute: 'numeric', hour12: true}
@@ -351,11 +412,12 @@ function renderGraph(serverid) {
 	
 	var chartg = row.getElementsByClassName("chartg")[0];
 	var chartWidthPad = 30;
-	var chartHeightPad = 10;
+	var chartHeightPad = 21; // below the chart area, with room for the time labels
+	var chartTopPad = 10;
 	var svgWidth = row.offsetWidth - (20 + playerListWidth);
 	var chartWidth = svgWidth - (chartWidthPad);
 	var svgHeight = chart.getAttribute("height");
-	var chartHeight = svgHeight - (chartHeightPad*2);
+	var chartHeight = svgHeight - chartHeightPad - chartTopPad;
 	
 	chart.setAttribute("width", svgWidth + "px");
 	chart.setAttribute("viewBox", "0 " + -svgHeight + " " + svgWidth + " " + svgHeight);
@@ -410,6 +472,19 @@ function renderGraph(serverid) {
 		var end = (chartWidth+chartWidthPad-1) + "," + (chartHeightPad+chartHeight);
 		var polyline = '<polyline fill="none" stroke="#444" stroke-width="1" points="' + start + " " + end + '"/>';
 		html += polyline;
+	}
+	
+	// time labels along the x axis
+	{
+		let ticks = get_time_ticks(viewStart, viewEnd, Math.max(2, Math.floor(chartWidth / 70)));
+		for (let k = 0; k < ticks.length; k++) {
+			let x = chartWidthPad + (ticks[k].time - viewStart) / viewSpan * chartWidth;
+			html += '<polyline fill="none" stroke="#2a2a2a" stroke-width="1" points="' + x + ',' + chartHeightPad + ' ' + x + ',' + (chartHeightPad+chartHeight) + '"/>';
+			html += '<polyline fill="none" stroke="#444" stroke-width="1" points="' + x + ',' + (chartHeightPad-4) + ' ' + x + ',' + chartHeightPad + '"/>';
+			if (x > chartWidthPad + 12 && x < chartWidthPad + chartWidth - 12) {
+				html += '<text x="' + x + '" y="' + -(chartHeightPad-10) + '" fill="#aaa" transform="scale(1,-1)" style="text-anchor: middle; font-size: 11px;">' + ticks[k].label + '</text>';
+			}
+		}
 	}
 	
 	let unreachablePeriods = [];
