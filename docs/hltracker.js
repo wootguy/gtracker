@@ -1,6 +1,7 @@
 var database_server = "https://w00tguy.no-ip.org/hltracker/";
 var stats_live_path = "stats/live/";
 var stats_avg_path = "stats/avg/";
+var stats_active_path = "stats/active/";
 var stats_rank_path = "stats/rank/";
 var g_server_data = null;
 var g_server_list = [];
@@ -16,6 +17,9 @@ const RANK_STAT_INTERVAL = 60; // gaps between rank data points
 const RANK_STAT_AVG_INTERVAL = 60*60; // gaps between rank data points in averaged data
 var g_timeWindow = 60*60*24*14; // ignore stats older than this when generating graphs
 var g_useAvgData = false;
+var g_zoom = null; // {start, end} unix times of the region selected by dragging on a graph, applied to all graphs
+const LIVE_STATS_MAX_AGE = 60*60*24*30; // the live stat files only hold the last 30 days of per-minute data
+const ZOOM_MIN_SPAN = 60*10;
 var g_graphMode = "players"; // "players" or "rank"
 
 const FL_RANK_RANK16 = 64;		// rank is an absolute 16 bit value instead of a delta in this byte
@@ -303,8 +307,41 @@ function rankCompare(a, b) {
 	return 0;
 }
 
+// the time range, sampling interval and data file the graphs currently display
+function get_graph_view() {
+	let now = Math.round(new Date().getTime() / 1000);
+	let view;
+	if (g_zoom) {
+		let avg = (g_zoom.end - g_zoom.start) > LIVE_STATS_MAX_AGE;
+		let path = avg ? stats_avg_path : (g_zoom.start >= now - LIVE_STATS_MAX_AGE ? stats_live_path : stats_active_path);
+		view = {start: g_zoom.start, end: g_zoom.end, avg: avg, path: path};
+	} else {
+		view = {start: now - g_timeWindow, end: now, avg: g_useAvgData, path: g_useAvgData ? stats_avg_path : stats_live_path};
+	}
+	let interval = view.avg ? RANK_STAT_AVG_INTERVAL : RANK_STAT_INTERVAL;
+	view.points = Math.max(1, Math.round((view.end - view.start) / interval));
+	view.interval = (view.end - view.start) / view.points;
+	return view;
+}
+
+function format_zoom_range(start, end) {
+	let opts = (end - start) <= 60*60*24*2
+		? {month: 'short', day: 'numeric', hour: 'numeric', minute: 'numeric', hour12: true}
+		: {year: 'numeric', month: 'short', day: 'numeric'};
+	return new Date(start*1000).toLocaleString(undefined, opts) + " - " + new Date(end*1000).toLocaleString(undefined, opts);
+}
+
+function set_zoom(zoom) {
+	g_zoom = zoom;
+	reload_charts();
+}
+
 function renderGraph(serverid) {	
 	let datapoints = g_server_stats[serverid]["data"];
+	let viewStart = g_server_stats[serverid]["start"];
+	let viewEnd = g_server_stats[serverid]["end"];
+	let viewSpan = viewEnd - viewStart;
+	let viewAvg = g_server_stats[serverid]["avg"];
 	
 	var row = document.getElementsByClassName("server-content-row " + serverid)[0];
 	var chart = row.getElementsByClassName("chart")[0];
@@ -438,10 +475,74 @@ function renderGraph(serverid) {
 		html += polyline;
 	}
 	
+	html += '<rect class="zoom-select hidden" x="0" y="' + chartHeightPad + '" width="0" height="' + chartHeight + '" fill="#fff" fill-opacity="0.15"/>';
+	if (g_zoom) {
+		html += '<text class="zoom-label" x="' + (chartWidth+chartWidthPad-6) + '" y="' + -(chartHeightPad+chartHeight-10) 
+			+ '" fill="#aaa" transform="scale(1,-1)"><title>Click or double-click the graph to reset the zoom</title>' 
+			+ format_zoom_range(viewStart, viewEnd) + '  [reset zoom]</text>';
+	}
 	html += '<polyline class="hover-line" fill="none" stroke="#888" stroke-width="1" points="0 0 0 0"/>';
 	chartg.innerHTML = html;
 	let hoverline = chartg.getElementsByClassName("hover-line")[0];
-	hoverline = chartg.getElementsByClassName("hover-line")[0];
+	
+	// x position in the svg -> unix time
+	let chartXToTime = function(x) {
+		return viewStart + Math.min(Math.max((x - chartWidthPad) / chartWidth, 0), 1) * viewSpan;
+	};
+	let mouseToChartX = function(event) {
+		return Math.min(Math.max(event.clientX - chart.getBoundingClientRect().left, chartWidthPad), chartWidth + chartWidthPad);
+	};
+	
+	// click and drag to zoom in on a region of time
+	chart.onmousedown = function(event) {
+		if (event.button != 0) {
+			return;
+		}
+		event.preventDefault(); // no text selection while dragging
+		if (event.target.classList.contains("zoom-label")) {
+			set_zoom(null);
+			return;
+		}
+		
+		let dragStartX = mouseToChartX(event);
+		let onMove = function(event) {
+			let x = mouseToChartX(event);
+			let rect = chart.getElementsByClassName("zoom-select")[0];
+			if (rect) {
+				rect.classList.remove("hidden");
+				rect.setAttribute("x", Math.min(x, dragStartX));
+				rect.setAttribute("width", Math.abs(x - dragStartX));
+			}
+		};
+		let onUp = function(event) {
+			document.removeEventListener("mousemove", onMove);
+			document.removeEventListener("mouseup", onUp);
+			let rect = chart.getElementsByClassName("zoom-select")[0];
+			if (rect) {
+				rect.classList.add("hidden");
+			}
+			
+			let x = mouseToChartX(event);
+			if (Math.abs(x - dragStartX) < 3) {
+				return; // just a click
+			}
+			let start = chartXToTime(Math.min(x, dragStartX));
+			let end = chartXToTime(Math.max(x, dragStartX));
+			if (end - start < ZOOM_MIN_SPAN) {
+				let mid = (start + end) / 2;
+				start = mid - ZOOM_MIN_SPAN/2;
+				end = mid + ZOOM_MIN_SPAN/2;
+			}
+			set_zoom({start: Math.round(start), end: Math.round(end)});
+		};
+		document.addEventListener("mousemove", onMove);
+		document.addEventListener("mouseup", onUp);
+	};
+	chart.ondblclick = function(event) {
+		if (g_zoom) {
+			set_zoom(null);
+		}
+	};
 	let hoverInfo = document.getElementById("hover-tooltip");
 	
 	chart.onmousemove = function(event) {
@@ -449,13 +550,14 @@ function renderGraph(serverid) {
 		const lineX = Math.min(Math.max(mouseX - chart.getBoundingClientRect().left, chartWidthPad), svgWidth-1);
 		const relativeX = lineX - chartWidthPad;
 		const percentX = 1.0 - (relativeX / (chartWidth-1));
-		const hoverSeconds = g_server_data["lastUpdateTime"] - (percentX * g_timeWindow);
+		const hoverSeconds = chartXToTime(lineX);
+		const hoverIdx = Math.min(Math.max(Math.floor(relativeX / chartWidth * datapoints.length), 0), datapoints.length-1);
 		const hoverDate = new Date(hoverSeconds*1000);
 		
 		hoverline.classList.remove("hidden");
 		hoverInfo.classList.remove("hidden");
 		
-		if (g_timeWindow <= 43200*60) { // 30d or less
+		if (viewSpan <= 43200*60) { // 30d or less
 			hoverInfo.textContent = hoverDate.toLocaleTimeString(undefined, {
 				weekday: 'short', 
 				month: 'short', 
@@ -465,12 +567,11 @@ function renderGraph(serverid) {
 				hour12: true
 			});
 			
-			if (!rankMode) {
-				let i = Math.min(Math.floor((1.0-percentX)*datapoints.length), datapoints.length-1);
-				let players = Math.max(0, datapoints[i]);
+			if (!rankMode && !viewAvg) {
+				let players = Math.max(0, datapoints[hoverIdx]);
 				hoverInfo.innerHTML += "<br>" + "Players: " + players;
 			}
-		} else if (g_timeWindow < 518400*60) { // 1y or less
+		} else if (viewSpan < 518400*60) { // 1y or less
 			hoverInfo.textContent = hoverDate.toLocaleString(undefined, {
 				weekday: 'short', 
 				year: 'numeric', 
@@ -488,8 +589,7 @@ function renderGraph(serverid) {
 		
 		if (rankMode) {
 			// ranks aren't averaged, so they're shown for every time window
-			let i = Math.min(Math.floor((1.0-percentX)*datapoints.length), datapoints.length-1);
-			let rank = datapoints[i];
+			let rank = datapoints[hoverIdx];
 			hoverInfo.innerHTML += "<br>" + (rank > 0 ? "Rank: " + rank : (rank == -3 ? "No rank data" : "Not ranked"));
 		}
 		
@@ -642,18 +742,18 @@ function parseStatFile(serverid, dataView) {
 		return;
 	}
 	
-	let now = Math.round(new Date().getTime() / 1000);
+	let view = get_graph_view();
 	let rankDataPoints = [];
 	let playerCount = 0;
-	let rankStartTime = now - g_timeWindow;
+	let rankStartTime = view.start;
 	let nextRankTime = rankStartTime;
 	let statTime = 0;
 	let lastStatTime = 0;
 	let lastUnreachable = false;
 	let lastUnreachableWasProgramRestart = false;
 	let historyStarted = false;
-	let interval = g_useAvgData ? RANK_STAT_AVG_INTERVAL : RANK_STAT_INTERVAL;
-	let expectedRankDatapoints = ((g_timeWindow) / (interval));
+	let interval = view.interval;
+	let expectedRankDatapoints = view.points;
 	
 	while (offset < dataView.byteLength) {
 		let stat = dataView.getUint8(offset, true);
@@ -717,9 +817,12 @@ function parseStatFile(serverid, dataView) {
 		lastStatTime = statTime;
 		historyStarted = true;
 		
+		if (rankDataPoints.length >= expectedRankDatapoints) {
+			break; // past the end of the view
+		}
 	}
 	
-	while (now >= nextRankTime) { // back-fill gaps in data with last known player count
+	while (rankDataPoints.length < expectedRankDatapoints) { // back-fill gaps in data with last known player count
 		if (lastUnreachable && lastUnreachableWasProgramRestart) {
 			rankDataPoints.push(-2);
 		} else if (lastUnreachable) {
@@ -730,25 +833,24 @@ function parseStatFile(serverid, dataView) {
 		
 		nextRankTime = rankStartTime + rankDataPoints.length * interval;
 	}
-	rankDataPoints.pop();
-	if (rankDataPoints.length != expectedRankDatapoints) {
-		console.log("Unexpected rank data points" + rankDataPoints.length + "/" + expectedRankDatapoints);
-		rankDataPoints = [];
-	}
+	rankDataPoints.length = expectedRankDatapoints;
 	
 	g_server_stats[serverid] = {
 		data: rankDataPoints,
-		dataView: dataView
+		dataView: dataView,
+		start: view.start,
+		end: view.end,
+		avg: view.avg
 	}
 }
 
 function parseRankFile(serverid, dataView) {
 	// Ranks change at most once per rank update (hourly), so sample a fixed number of points
 	// across the window instead of one per minute/hour. Fewer points keeps redraws fast.
-	let numDataPoints = Math.min(g_timeWindow / RANK_STAT_INTERVAL, RANK_GRAPH_MAX_POINTS);
-	let interval = g_timeWindow / numDataPoints;
-	let now = Math.round(new Date().getTime() / 1000);
-	let startTime = now - g_timeWindow;
+	let view = get_graph_view();
+	let numDataPoints = Math.max(1, Math.min(Math.round((view.end - view.start) / RANK_STAT_INTERVAL), RANK_GRAPH_MAX_POINTS));
+	let interval = (view.end - view.start) / numDataPoints;
+	let startTime = view.start;
 	
 	// rank changes, in time order
 	let changes = [];
@@ -812,7 +914,10 @@ function parseRankFile(serverid, dataView) {
 	
 	g_server_stats[serverid] = {
 		data: rankDataPoints,
-		dataView: dataView
+		dataView: dataView,
+		start: view.start,
+		end: view.end,
+		avg: false
 	}
 }
 
@@ -822,13 +927,27 @@ function parseGraphFile(serverid, dataView) {
 	} else {
 		parseStatFile(serverid, dataView);
 	}
+	if (g_server_stats[serverid]) {
+		g_server_stats[serverid].path = get_graph_data_path(serverid);
+	}
+}
+
+// draw from the data already loaded, unless the view now needs a different data file
+function redraw_graph(serverid) {
+	let stats = g_server_stats[serverid];
+	if (stats && stats.path == get_graph_data_path(serverid)) {
+		parseGraphFile(serverid, stats.dataView);
+		renderGraph(serverid);
+	} else {
+		fetch_graph(serverid);
+	}
 }
 
 function get_graph_data_path(serverid) {
 	if (g_graphMode == "rank") {
 		return database_server + stats_rank_path + serverid + ".dat";
 	}
-	return database_server + (g_useAvgData ? stats_avg_path : stats_live_path) + serverid + ".dat";
+	return database_server + get_graph_view().path + serverid + ".dat";
 }
 
 function fetch_graph(serverid) {
@@ -842,8 +961,8 @@ function fetch_graph(serverid) {
 		console.log("Fetch: " + datpath);
 		let mode = g_graphMode;
 		fetchBinaryFile(datpath, function(data) {
-			if (mode != g_graphMode) {
-				return; // graph mode changed while fetching
+			if (mode != g_graphMode || datpath != get_graph_data_path(serverid)) {
+				return; // graph mode or zoom changed while fetching
 			}
 			if (data) {
 				g_data_cache[datpath] = new DataView(data);
@@ -881,12 +1000,7 @@ function expand_server_row(serverid, redraw, no_save_settings) {
 	expand_row.classList.add("expanded");
 	
 	if (redraw) {
-		if (serverid in g_server_stats) {
-			parseGraphFile(serverid, g_server_stats[serverid]["dataView"]);
-			renderGraph(serverid);
-		} else {
-			fetch_graph(serverid);
-		}
+		redraw_graph(serverid);
 		
 		updatePlayerTable(serverid);
 	}
@@ -1104,6 +1218,7 @@ function load_settings() {
 			timebuts[i].classList.add("active");
 			let minutes = parseInt(timebuts[i].getAttribute("minutes"));
 			g_timeWindow = minutes*60;
+			g_useAvgData = minutes > 60*24*30;
 		} else {
 			timebuts[i].classList.remove("active");
 		}
@@ -1195,13 +1310,7 @@ function refetch_charts(delay) {
 function reload_charts() {
 	var graphs = document.getElementsByClassName("server-content-row expanded");
 	for (var i = 0; i < graphs.length; i++) {
-		var serverid = graphs[i].getAttribute("key");
-		if (g_server_stats[serverid] == undefined) {
-			fetch_graph(serverid);
-		} else {
-			parseGraphFile(serverid, g_server_stats[serverid]["dataView"]);
-			renderGraph(serverid);
-		}
+		redraw_graph(graphs[i].getAttribute("key"));
 	}
 }
 
@@ -1225,6 +1334,7 @@ function change_time_window() {
 	event.currentTarget.classList.add("active");
 	let minutes = parseInt(event.currentTarget.getAttribute("minutes"));
 	g_timeWindow = minutes*60;
+	g_zoom = null;
 	
 	let wasUsingAvg = g_useAvgData;
 	g_useAvgData = minutes > 60*24*30;
