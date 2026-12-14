@@ -1159,15 +1159,12 @@ bool compareByRank(const ServerState& a, const ServerState& b)
 	return a.rankSum > b.rankSum;
 }
 
-bool loadRankHistory(ServerState& state, uint16_t& lastRank, uint32_t& lastRankWriteTime, uint32_t now) {
-	FILE* file = loadRankFile(state);
-
-	if (!file) {
-		return false;
-	}
-
+// reads rank entries from the current position (just after the header) to the end of the file
+bool readRankEntries(FILE* file, uint16_t& lastRank, uint32_t& lastRankWriteTime, uint32_t& firstRankWriteTime) {
 	lastRank = 0;
 	lastRankWriteTime = 0;
+	firstRankWriteTime = 0;
+	bool isFirstEntry = true;
 
 	while (1) {
 		uint8_t rankChange;
@@ -1180,12 +1177,10 @@ bool loadRankHistory(ServerState& state, uint16_t& lastRank, uint32_t& lastRankW
 		if (flags & FL_RANK_RANK16) {
 			if (rankDelta) {
 				printf("Invalid rank bits in 16bit delta\n");
-				fclose(file);
 				return false;
 			}
 			if (!fread(&lastRank, sizeof(uint16_t), 1, file)) {
 				printf("Failed to read rank\n");
-				fclose(file);
 				return false;
 			}
 		}
@@ -1197,7 +1192,6 @@ bool loadRankHistory(ServerState& state, uint16_t& lastRank, uint32_t& lastRankW
 			int newRank = (int)lastRank + (int)rankSigned;
 			if (newRank < 0 || newRank > 65535) {
 				printf("Invalid new rank: %d\n", newRank);
-				fclose(file);
 				return false;
 			}
 			lastRank = newRank;
@@ -1206,7 +1200,6 @@ bool loadRankHistory(ServerState& state, uint16_t& lastRank, uint32_t& lastRankW
 		if (flags & FL_RANK_TIME32) {
 			if (!fread(&lastRankWriteTime, sizeof(uint32_t), 1, file)) {
 				printf("Failed to read rank time\n");
-				fclose(file);
 				return false;
 			}
 		}
@@ -1214,14 +1207,34 @@ bool loadRankHistory(ServerState& state, uint16_t& lastRank, uint32_t& lastRankW
 			uint16_t delta;
 			if (!fread(&delta, sizeof(uint16_t), 1, file)) {
 				printf("Failed to read rank time delta\n");
-				fclose(file);
 				return false;
 			}
 			lastRankWriteTime += delta;
 		}
+
+		if (isFirstEntry) {
+			firstRankWriteTime = lastRankWriteTime;
+			isFirstEntry = false;
+		}
 	}
 
+	return true;
+}
+
+bool loadRankHistory(ServerState& state, uint16_t& lastRank, uint32_t& lastRankWriteTime, uint32_t now) {
+	FILE* file = loadRankFile(state);
+
+	if (!file) {
+		return false;
+	}
+
+	uint32_t firstRankWriteTime;
+	bool ok = readRankEntries(file, lastRank, lastRankWriteTime, firstRankWriteTime);
 	fclose(file);
+
+	if (!ok) {
+		return false;
+	}
 
 	if (lastRankWriteTime > now) {
 		printf("Invalid rank time parsed: %u\n", lastRankWriteTime);
@@ -1231,8 +1244,126 @@ bool loadRankHistory(ServerState& state, uint16_t& lastRank, uint32_t& lastRankW
 	return true;
 }
 
+// opens a rank file and validates its header. Returns the file positioned after the header, or NULL.
+FILE* openRankFileAt(const string& fpath) {
+	FILE* file = fopen(fpath.c_str(), "rb");
+	if (!file) {
+		printf("Failed to open rank file (%d): %s\n", errno, fpath.c_str());
+		return NULL;
+	}
+
+	StatFileHeader header;
+	if (!fread(&header, sizeof(StatFileHeader), 1, file) || header.version != STAT_FILE_VERSION
+		|| strncmp(header.magic, rankFileMagicBytes, 4)) {
+		printf("Invalid rank file header: %s\n", fpath.c_str());
+		fclose(file);
+		return NULL;
+	}
+
+	return file;
+}
+
+bool readFileBytes(const string& fpath, vector<uint8_t>& out) {
+	FILE* file = fopen(fpath.c_str(), "rb");
+	if (!file) {
+		return false;
+	}
+	fseek(file, 0, SEEK_END);
+	long sz = ftell(file);
+	fseek(file, 0, SEEK_SET);
+	out.resize(sz);
+	bool ok = sz == 0 || fread(&out[0], sz, 1, file) == 1;
+	fclose(file);
+	return ok;
+}
+
+// Servers revived from the archive used to start a new rank file while their old rank history stayed
+// in the archive. If both files exist, join them into the current rank file and remove the archived one.
+bool mergeArchivedRankFile(ServerState& state) {
+	string fpath = state.getRankHistFilePath();
+	string archivePath = state.getRankArchiveFilePath();
+
+	if (!fileExists(fpath) || !fileExists(archivePath)) {
+		return true; // nothing to merge
+	}
+
+	uint16_t lastRank;
+	uint32_t archiveFirstTime, archiveLastTime, currentFirstTime, currentLastTime;
+
+	FILE* archived = openRankFileAt(archivePath);
+	if (!archived) {
+		return false;
+	}
+	bool ok = readRankEntries(archived, lastRank, archiveLastTime, archiveFirstTime);
+	fclose(archived);
+	if (!ok) {
+		printf("Rank merge failed. Can't parse archived rank file: %s\n", archivePath.c_str());
+		return false;
+	}
+
+	FILE* currentFile = openRankFileAt(fpath);
+	if (!currentFile) {
+		return false;
+	}
+	ok = readRankEntries(currentFile, lastRank, currentLastTime, currentFirstTime);
+	fclose(currentFile);
+	if (!ok) {
+		printf("Rank merge failed. Can't parse rank file: %s\n", fpath.c_str());
+		return false;
+	}
+
+	if (archiveLastTime > currentFirstTime) {
+		printf("Rank merge failed. Archived rank history overlaps the current one: %s\n", fpath.c_str());
+		return false;
+	}
+
+	// The current file always starts with an absolute rank and time, so its entries can follow the archived ones as-is
+	vector<uint8_t> archiveBytes, currentBytes;
+	if (!readFileBytes(archivePath, archiveBytes) || !readFileBytes(fpath, currentBytes)) {
+		printf("Rank merge failed. Can't read rank files: %s\n", fpath.c_str());
+		return false;
+	}
+
+	string tempPath = fpath + ".merge";
+	FILE* out = fopen(tempPath.c_str(), "wb");
+	if (!out) {
+		printf("Rank merge failed. Can't create %s\n", tempPath.c_str());
+		return false;
+	}
+	size_t headerSize = sizeof(StatFileHeader);
+	ok = fwrite(&archiveBytes[0], archiveBytes.size(), 1, out) == 1;
+	if (currentBytes.size() > headerSize) {
+		ok = ok && fwrite(&currentBytes[headerSize], currentBytes.size() - headerSize, 1, out) == 1;
+	}
+	ok = (fclose(out) == 0) && ok;
+	if (!ok) {
+		printf("Rank merge failed. Can't write %s\n", tempPath.c_str());
+		remove(tempPath.c_str());
+		return false;
+	}
+
+	if (remove(fpath.c_str()) != 0 || rename(tempPath.c_str(), fpath.c_str()) != 0) {
+		printf("Rank merge failed. Can't replace %s (merged copy left at %s)\n", fpath.c_str(), tempPath.c_str());
+		return false;
+	}
+	remove(archivePath.c_str());
+
+	printf("Merged archived rank history into: %s\n", fpath.c_str());
+	return true;
+}
+
 bool writeRankFile(ServerState& state, uint16_t rank, uint32_t now) {
 	string fpath = state.getRankHistFilePath();
+
+	mergeArchivedRankFile(state);
+
+	if (!fileExists(fpath) && fileExists(state.getRankArchiveFilePath())) {
+		// server was revived. Continue its archived rank history instead of starting a new file.
+		FILE* unarchived = loadRankFile(state);
+		if (unarchived) {
+			fclose(unarchived);
+		}
+	}
 
 	FILE* file = NULL;
 	uint16_t lastRank = 0;
