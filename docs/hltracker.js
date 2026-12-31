@@ -12,6 +12,7 @@ const FL_PCNT_TIME16 = 64;		// time delta is 16 bits and relative to the last st
 const FL_PCNT_TIME32 = 128;		// time is a 32 bit absoulte value
 const PCNT_FL_MASK = (FL_PCNT_TIME16|FL_PCNT_TIME32);
 const PCNT_UNREACHABLE = (PCNT_FL_MASK);
+const FL_PCNT_EXTENDED = 1;		// set in an unreachable byte if the server is reachable and the next byte is the player count (> 63)
 
 const RANK_STAT_INTERVAL = 60; // gaps between rank data points
 const RANK_STAT_AVG_INTERVAL = 60*60; // gaps between rank data points in averaged data
@@ -443,9 +444,16 @@ function renderGraph(serverid) {
 			if (r > 1) yTicks.push(r);
 		}
 	} else {
-		let yScale = chartHeight / 32.0;
+		// 32 players tall, unless modded servers had more than that in the time window
+		let maxPlayers = 32;
+		for (let i = 0; i < datapoints.length; i++) {
+			while (datapoints[i] > maxPlayers) {
+				maxPlayers *= 2;
+			}
+		}
+		let yScale = chartHeight / maxPlayers;
 		valueToY = function(players) { return players * yScale; };
-		yTicks = [0, 8, 16, 24, 32];
+		yTicks = [0, 0.25, 0.5, 0.75, 1].map(f => f * maxPlayers);
 	}
 	
 	// horizontal lines
@@ -839,18 +847,19 @@ function parseStatFile(serverid, dataView) {
 		let unreachable = false;
 		
 		if ((stat & PCNT_FL_MASK) == PCNT_UNREACHABLE) {
-			newPlayerCount = 0;
-			unreachable = true;
 			flags = (stat << 2) & PCNT_FL_MASK;
-			if (stat & 0x0f) {
+			if (stat & FL_PCNT_EXTENDED) {
+				newPlayerCount = dataView.getUint8(offset, true);
+				offset += 1;
+			} else {
+				unreachable = true;
+			}
+			if (stat & 0x0f & ~FL_PCNT_EXTENDED) {
 				console.log("Invalid flags in unreachable byte " + stat);
 			}
 		}
 		else {
 			newPlayerCount = stat & ~PCNT_FL_MASK;
-			if (newPlayerCount > 32) {
-				console.log("Invalid player count");
-			}
 		}
 
 		if (flags & FL_PCNT_TIME32) {

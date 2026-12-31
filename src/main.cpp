@@ -90,6 +90,11 @@ struct StatFileHeader {
 #define PCNT_UNREACHABLE (PCNT_FL_MASK) // if both are set, the server is unreachable
 // if neither are set, time delta is 8-bits and relative to the last stat
 
+// Unreachable bytes store their time flags in bits 4-5 (shifted right by 2). If this bit is also set, then the
+// server is reachable but has too many players for 6 bits. The player count is in the next byte, before the time.
+#define FL_PCNT_EXTENDED 1
+#define PCNT_MAX_INLINE 63		// max player count that fits in the same byte as the time flags
+
 #define FL_RANK_RANK16 64		// ranking is not a delta and so does not fit in this byte
 #define FL_RANK_TIME32 128		// time delta is 32 bits instead of 16
 #define FL_RANK_MASK (FL_RANK_RANK16|FL_RANK_TIME32)
@@ -132,6 +137,7 @@ uint32_t g_lastRankTime = 0;
 uint32_t g_lastUpdateTime = 0;
 
 bool writeServerStat(ServerState& state, int newPlayerCount, bool unreachable, uint32_t now);
+bool readStatByte(FILE* file, uint8_t& playerCount, bool& unreachable, uint8_t& timeFlags);
 bool createServerStatFile(ServerState& newState);
 bool loadServerHistory(ServerState& state, uint32_t now, bool programRestarted);
 bool validateStatName(string name);
@@ -588,27 +594,10 @@ bool loadServerHistory(ServerState& state, uint32_t now, bool programRestarted) 
 	state.players = 0;
 
 	while (1) {
-		uint8_t stat;
-		if (!fread(&stat, sizeof(uint8_t), 1, file)) {
+		uint8_t flags;
+		uint8_t newPlayerCount;
+		if (!readStatByte(file, newPlayerCount, state.unreachable, flags)) {
 			break;
-		}
-		uint8_t flags = stat & PCNT_FL_MASK;
-		uint8_t newPlayerCount = 0;
-
-		if ((stat & PCNT_FL_MASK) == PCNT_UNREACHABLE) {
-			newPlayerCount = 0;
-			state.unreachable = true;
-			flags = (stat << 2) & PCNT_FL_MASK;
-			if (stat & 0x0f) {
-				printf("Invalid flags in unreachable byte %X\n", (int)stat);
-			}
-		}
-		else {
-			state.unreachable = false;
-			newPlayerCount = stat & ~PCNT_FL_MASK;
-			if (state.players > 32) {
-				printf("Invalid player count\n");
-			}
 		}
 
 		int dt = 0;
@@ -753,6 +742,56 @@ bool writeDelta(uint32_t timeFrom, uint32_t timeTo, FILE* file) {
 	return true;
 }
 
+// writes the stat byte, and the extended player count byte if needed. The time should be written next.
+bool writeStatByte(uint8_t playerCount, bool unreachable, uint8_t timeFlags, FILE* file) {
+	if (unreachable) {
+		uint8_t stat = PCNT_UNREACHABLE | (timeFlags >> 2);
+		return fwriteVerbose(&stat, sizeof(uint8_t), file, "stat");
+	}
+	if (playerCount > PCNT_MAX_INLINE) {
+		uint8_t stat[2] = { (uint8_t)(PCNT_UNREACHABLE | (timeFlags >> 2) | FL_PCNT_EXTENDED), playerCount };
+		return fwriteVerbose(stat, sizeof(stat), file, "stat");
+	}
+	uint8_t stat = timeFlags | playerCount;
+	return fwriteVerbose(&stat, sizeof(uint8_t), file, "stat");
+}
+
+// reads the stat byte, and the extended player count byte if there is one. The time should be read next.
+// returns false at the end of the file
+bool readStatByte(FILE* file, uint8_t& playerCount, bool& unreachable, uint8_t& timeFlags) {
+	uint8_t stat;
+	if (!fread(&stat, sizeof(uint8_t), 1, file)) {
+		return false;
+	}
+
+	playerCount = 0;
+	unreachable = false;
+	timeFlags = stat & PCNT_FL_MASK;
+
+	if (timeFlags != PCNT_UNREACHABLE) {
+		playerCount = stat & ~PCNT_FL_MASK;
+		return true;
+	}
+
+	timeFlags = (stat << 2) & PCNT_FL_MASK;
+
+	if (stat & FL_PCNT_EXTENDED) {
+		if (!fread(&playerCount, sizeof(uint8_t), 1, file)) {
+			printf("Failed to read extended player count\n");
+			return false;
+		}
+	}
+	else {
+		unreachable = true;
+	}
+
+	if (stat & 0x0f & ~FL_PCNT_EXTENDED) {
+		printf("Invalid flags in unreachable byte %X\n", (int)stat);
+	}
+
+	return true;
+}
+
 bool writeLiveStatFiles(ServerState& state, uint32_t now) {
 	FILE* historyFile = loadStatFile(state);
 
@@ -792,29 +831,16 @@ bool writeLiveStatFiles(ServerState& state, uint32_t now) {
 	bool success = true;
 
 	while (1) {		
-		uint8_t stat;
-		if (!fread(&stat, sizeof(uint8_t), 1, historyFile)) {
+		uint8_t flags;
+		uint8_t playerCount;
+		bool unreachable;
+		if (!readStatByte(historyFile, playerCount, unreachable, flags)) {
 			break;
 		}
-		uint8_t flags = stat & PCNT_FL_MASK;
-		uint8_t playerCount = 0;
 
-		if (withinLiveStatRange && !fwriteVerbose(&stat, sizeof(uint8_t), liveFile, "live stat")) {
+		if (withinLiveStatRange && !writeStatByte(playerCount, unreachable, flags, liveFile)) {
 			success = false;
 			break;
-		}
-
-		if ((stat & PCNT_FL_MASK) == PCNT_UNREACHABLE) {
-			flags = (stat << 2) & PCNT_FL_MASK;
-			if (stat & 0x0f) {
-				printf("Invalid flags in unreachable byte %X\n", (int)stat);
-			}
-		}
-		else {
-			playerCount = stat & ~PCNT_FL_MASK;
-			if (playerCount > 32) {
-				printf("Invalid player count\n");
-			}
 		}
 
 		if (flags & FL_PCNT_TIME32) {
@@ -859,12 +885,7 @@ bool writeLiveStatFiles(ServerState& state, uint32_t now) {
 			withinLiveStatRange = true;
 
 			// first stat should always write the full time
-			uint8_t firstStat = FL_PCNT_TIME32 | playerCount;
-			if ((stat & PCNT_FL_MASK) == PCNT_UNREACHABLE) {
-				firstStat = PCNT_UNREACHABLE | (FL_PCNT_TIME32 >> 2);
-			}
-
-			fwrite(&firstStat, sizeof(uint8_t), 1, liveFile);
+			writeStatByte(playerCount, unreachable, FL_PCNT_TIME32, liveFile);
 			fwrite(&statTime, sizeof(uint32_t), 1, liveFile);
 		}
 
@@ -891,16 +912,8 @@ bool writeLiveStatFiles(ServerState& state, uint32_t now) {
 			total /= (float)avgHistory.size();
 
 			uint8_t avgCount = (uint8_t)(total + 0.5f);
-			if (avgCount > 32) {
-				printf("Impossible average: %d > 32\n", (int)avgCount);
-				avgCount = 0;
-				success = false;
-				break;
-			}
 
-			uint8_t avgStat = avgFlags | avgCount;
-
-			fwrite(&avgStat, sizeof(uint8_t), 1, avgFile);
+			writeStatByte(avgCount, false, avgFlags, avgFile);
 			writeDelta(lastAvgStatWrite, statTime, avgFile);
 
 			lastAvgStatWrite = statTime;
@@ -941,7 +954,6 @@ bool createServerStatFile(ServerState& newState) {
 	writeStatHeader(file, statFileMagicBytes, fpath);
 
 	g_writeStats.bytesWritten += sizeof(StatFileHeader);
-	newState.players = 255; // force a stat write
 	fclose(file);
 
 	return true;
@@ -955,7 +967,8 @@ bool writeServerStat(ServerState& state, int newPlayerCount, bool unreachable, u
 		printf("Invalid last write time! +%u\n", state.lastWriteTime - now);
 		return false;
 	}
-	if (state.players == newPlayerCount && unreachable == state.unreachable) {
+	bool isFirstStat = state.lastWriteTime == 0; // always written, even if the player count matches
+	if (!isFirstStat && state.players == newPlayerCount && unreachable == state.unreachable) {
 		return true; // no delta to write
 	}
 
@@ -970,13 +983,12 @@ bool writeServerStat(ServerState& state, int newPlayerCount, bool unreachable, u
 		uint32_t unresponsiveDelta = now - state.lastResponseTime;
 		printf("Server is responding again (%.1f minutes): %s\n", unresponsiveDelta / 60.0f, dispName.c_str());
 	}
-	else if (state.players != 255 && !unreachable) {
+	else if (!isFirstStat && !unreachable) {
 		//printf("%d -> %d after %us: %s\n", state.players, newPlayerCount, writeTimeDelta, dispName.c_str());
 	}
 
 	state.players = unreachable ? 0 : newPlayerCount;
 
-	uint8_t stat = state.players;
 	uint8_t timeFlag = 0;
 
 	if (writeTimeDelta > 65535) {
@@ -986,14 +998,10 @@ bool writeServerStat(ServerState& state, int newPlayerCount, bool unreachable, u
 		timeFlag = FL_PCNT_TIME16;
 	}
 	
-	if (unreachable) {
-		// player count unknown, so use the unused bits for more flags
-		stat = PCNT_UNREACHABLE | (timeFlag >> 2);
+	writeStatByte(state.players, unreachable, timeFlag, file);
+	if (state.players > PCNT_MAX_INLINE) {
+		g_writeStats.bytesWritten += 1;
 	}
-	else {
-		stat |= timeFlag;
-	}
-	fwrite(&stat, sizeof(uint8_t), 1, file);
 	
 	if (writeTimeDelta > 65535) {
 		g_writeStats.bytesWritten += 1 + 4;
